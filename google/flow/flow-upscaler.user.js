@@ -5,10 +5,13 @@
 // @match       https://flow.google.com/project/*
 // @match       https://labs.google/fx/tools/flow/project/*
 // @grant       none
-// @version     2.8.19
+// @version     2.8.20
 // ==/UserScript==
 
 // --- VERSION LOG ---
+// v2.8.20: Floating Viewport-Locked Delete Button on Single-Image (/edit/) Pages
+//   - Moves the delete button on single-image (/edit/<id>) pages to float on the right border of the window (right: 10px, vertically centered).
+//   - Anchors position and inverse scale to window.visualViewport so even under heavy trackpad pinch-zoom, browser zoom, or canvas zoom, the delete button stays pinned to the right window border.
 // v2.8.19: Fix "Moved to Trash" Toast Blocker Clicking Undo
 //   - Fixed a bug in processTrashSnackbar where querying button[matsnackbaraction] matched and clicked the snackbar's "Undo" action button, which undid the trash action and restored images to the root of the Flow project.
 //   - Now strictly hides the snackbar overlay visually via CSS without clicking any action button on the toast.
@@ -105,7 +108,7 @@
 (function() {
     'use strict';
 
-    const SCRIPT_VERSION = 'v2.8.19';
+    const SCRIPT_VERSION = 'v2.8.20';
 
     console.log(`[Auto-Upscaler ${SCRIPT_VERSION}] Script loaded on:`, window.location.href);
 
@@ -820,8 +823,155 @@
     `;
     (document.head || document.documentElement).appendChild(toastBlockerStyle);
 
+    // ---- FLOATING VIEWPORT-LOCKED DELETE BUTTON ON SINGLE-IMAGE (/edit/) PAGES ----
+    const FLOATING_DEL_SIZE = 44;
+    const floatingDeleteBtn = document.createElement('button');
+    floatingDeleteBtn.id = 'flow-floating-delete-btn';
+    floatingDeleteBtn.type = 'button';
+    floatingDeleteBtn.title = 'Delete image';
+    floatingDeleteBtn.setAttribute('aria-label', 'Delete image');
+    Object.assign(floatingDeleteBtn.style, {
+        position: 'fixed',
+        right: '10px',
+        top: '50%',
+        transform: 'translateY(-50%)',
+        width: `${FLOATING_DEL_SIZE}px`,
+        height: `${FLOATING_DEL_SIZE}px`,
+        borderRadius: '50%',
+        backgroundColor: 'rgba(28, 28, 32, 0.92)',
+        color: '#fff',
+        border: '1px solid rgba(255, 255, 255, 0.25)',
+        boxShadow: '0 4px 14px rgba(0, 0, 0, 0.65)',
+        cursor: 'pointer',
+        zIndex: '2147483647',
+        display: 'none',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0',
+        margin: '0',
+        outline: 'none',
+        transition: 'background-color 0.15s ease, border-color 0.15s ease',
+    });
+
+    const floatingDeleteIcon = document.createElement('mat-icon');
+    floatingDeleteIcon.className = 'mat-icon notranslate google-symbols mat-icon-no-color';
+    floatingDeleteIcon.setAttribute('role', 'img');
+    floatingDeleteIcon.setAttribute('aria-hidden', 'true');
+    floatingDeleteIcon.setAttribute('data-mat-icon-type', 'font');
+    floatingDeleteIcon.textContent = 'delete';
+    Object.assign(floatingDeleteIcon.style, {
+        fontSize: '22px',
+        width: '22px',
+        height: '22px',
+        lineHeight: '22px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        pointerEvents: 'none',
+    });
+    floatingDeleteBtn.appendChild(floatingDeleteIcon);
+
+    floatingDeleteBtn.addEventListener('mouseenter', () => {
+        floatingDeleteBtn.style.backgroundColor = '#d32f2f';
+        floatingDeleteBtn.style.borderColor = '#ff6659';
+    });
+    floatingDeleteBtn.addEventListener('mouseleave', () => {
+        floatingDeleteBtn.style.backgroundColor = 'rgba(28, 28, 32, 0.92)';
+        floatingDeleteBtn.style.borderColor = 'rgba(255, 255, 255, 0.25)';
+    });
+
+    function findNativeEditDeleteButton() {
+        if (!window.location.pathname.includes('/edit/')) return null;
+        const icons = document.querySelectorAll('mat-icon, .google-symbols');
+        for (const icon of icons) {
+            if (icon.closest('#flow-floating-delete-btn')) continue;
+            if ((icon.textContent || '').trim() === 'delete') {
+                const btn = icon.closest('button, [role="button"], a');
+                if (btn) return btn;
+            }
+        }
+        return null;
+    }
+
+    floatingDeleteBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const nativeBtn = findNativeEditDeleteButton();
+        if (nativeBtn) {
+            nativeBtn.click();
+        }
+    });
+
+    function updateFloatingDeletePosition() {
+        if (floatingDeleteBtn.style.display === 'none') return;
+        const vv = window.visualViewport;
+        if (vv && vv.scale > 1.01) {
+            const invScale = 1 / vv.scale;
+            const scaledSize = FLOATING_DEL_SIZE * invScale;
+            const margin = 10 * invScale;
+            const left = vv.offsetLeft + vv.width - scaledSize - margin;
+            const top = vv.offsetTop + (vv.height / 2) - (scaledSize / 2);
+            floatingDeleteBtn.style.right = 'auto';
+            floatingDeleteBtn.style.left = `${left}px`;
+            floatingDeleteBtn.style.top = `${top}px`;
+            floatingDeleteBtn.style.transformOrigin = '0 0';
+            floatingDeleteBtn.style.transform = `scale(${invScale})`;
+        } else {
+            floatingDeleteBtn.style.left = 'auto';
+            floatingDeleteBtn.style.right = '10px';
+            floatingDeleteBtn.style.top = '50%';
+            floatingDeleteBtn.style.transformOrigin = 'center center';
+            floatingDeleteBtn.style.transform = 'translateY(-50%)';
+        }
+    }
+
+    function syncFloatingDeleteButton() {
+        if (window.top !== window.self) return;
+        const root = document.body || document.documentElement;
+        if (root && !document.getElementById('flow-floating-delete-btn')) {
+            root.appendChild(floatingDeleteBtn);
+        }
+
+        const nativeBtn = findNativeEditDeleteButton();
+        if (nativeBtn) {
+            // Hide the original inline delete button so it visually moves to the right window border
+            if (!nativeBtn.dataset.flowDeleteHidden) {
+                nativeBtn.dataset.flowDeleteHidden = 'true';
+                nativeBtn.style.setProperty('opacity', '0', 'important');
+                nativeBtn.style.setProperty('pointer-events', 'none', 'important');
+                nativeBtn.style.setProperty('width', '0px', 'important');
+                nativeBtn.style.setProperty('min-width', '0px', 'important');
+                nativeBtn.style.setProperty('padding', '0px', 'important');
+                nativeBtn.style.setProperty('margin', '0px', 'important');
+                nativeBtn.style.setProperty('overflow', 'hidden', 'important');
+                nativeBtn.style.setProperty('border', 'none', 'important');
+            }
+            if (floatingDeleteBtn.style.display !== 'flex') {
+                floatingDeleteBtn.style.display = 'flex';
+            }
+            updateFloatingDeletePosition();
+        } else {
+            if (floatingDeleteBtn.style.display !== 'none') {
+                floatingDeleteBtn.style.display = 'none';
+            }
+        }
+    }
+
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', updateFloatingDeletePosition, { passive: true });
+        window.visualViewport.addEventListener('scroll', updateFloatingDeletePosition, { passive: true });
+    }
+    window.addEventListener('resize', updateFloatingDeletePosition, { passive: true });
+    window.addEventListener('scroll', updateFloatingDeletePosition, { passive: true });
+
     // MutationObserver to catch snackbars as soon as Angular CDK appends them to DOM
+    // and keep the floating delete button synced on /edit/ navigation
     const toastObserver = new MutationObserver((mutations) => {
+        if (window.location.pathname.includes('/edit/')) {
+            syncFloatingDeleteButton();
+        } else if (floatingDeleteBtn.style.display !== 'none') {
+            floatingDeleteBtn.style.display = 'none';
+        }
         if (!isBlockTrashToastEnabled()) return;
         for (const m of mutations) {
             for (const n of m.addedNodes) {
@@ -834,6 +984,7 @@
     // Mount floating panel safely across SPA navigation / React hydration
     function mountControlPanel() {
         if (window.top !== window.self) return;
+        syncFloatingDeleteButton();
         if (document.getElementById('flow-auto-upscaler-panel')) return;
         const root = document.body || document.documentElement;
         if (root) {
