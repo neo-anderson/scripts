@@ -17,8 +17,9 @@ Checks:
    - If cleanup succeeds, prints PASSED with a warning pointing to the triage subfolder.
    - If rejected or if cleanup fails, prints FAILED.
 6. Offers to move all proper complete pairs and sidecars to a dedicated subfolder
-   (e.g. 'proper_pairs/'), making it easy to isolate, inspect, and work with only
-   the invalid or incomplete files left behind.
+   (e.g. 'proper_pairs/'), and any source/ingredient images starting with
+   'GoogleFlow_Source_' to a 'sources/' subfolder, making it easy to isolate,
+   inspect, and work with only the invalid or incomplete files left behind.
 7. Outputs comprehensive statistics:
    - Images downloaded per model
    - Total number of images
@@ -53,9 +54,11 @@ ALT_SIDECAR_PATTERN = re.compile(
 )
 
 SOURCE_PATTERN = re.compile(
-    r"^GoogleFlow_Source_(?P<id>[0-9a-zA-Z_-]+)\.(?P<ext>jpg|jpeg|png)$",
+    r"^GoogleFlow_Source_(?P<id>[0-9a-zA-Z_-]+)\.(?P<ext>jpg|jpeg|png|webp)$",
     re.IGNORECASE,
 )
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
 
 def extract_model_from_sidecar(sidecar_path: Path) -> str:
@@ -284,6 +287,81 @@ def triage_and_resolve_duplicates(
         return False
 
 
+def _offer_and_move_files(
+    files_to_move: list[Path],
+    target_dir: Path,
+    subfolder_name: str,
+    header_title: str,
+    description_line: str,
+    prompt_text: str,
+    flag_hint: str,
+    skip_label: str,
+    success_label: str,
+    auto_move: bool = False,
+) -> int:
+    """
+    Shared helper to prompt (or auto-move) a list of files from target_dir into
+    target_dir / subfolder_name. Returns the number of files moved.
+    """
+    if not files_to_move:
+        return 0
+
+    print("\n----------------------------------------------------------------------")
+    print(f" {header_title}")
+    print("----------------------------------------------------------------------")
+    print(description_line)
+    print(f"  {target_dir}")
+
+    do_move = False
+    if auto_move:
+        print(f"\n{flag_hint} flag provided. Moving to '{subfolder_name}/' automatically.")
+        do_move = True
+    elif sys.stdin.isatty():
+        try:
+            resp = input(f"\n{prompt_text}").strip().lower()
+            do_move = resp in ("y", "yes")
+        except (KeyboardInterrupt, EOFError):
+            print(f"\nSkipped moving {skip_label}.")
+            return 0
+    else:
+        print(f"\nNon-interactive session. Use {flag_hint} to automatically move to '{subfolder_name}/'.")
+        return 0
+
+    if not do_move:
+        print(f"Skipped. {skip_label.capitalize()} will remain in the current directory.")
+        return 0
+
+    dest_dir = target_dir / subfolder_name
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    moved_count = 0
+    for f in files_to_move:
+        try:
+            dest_file = dest_dir / f.name
+            shutil.move(str(f), str(dest_file))
+            moved_count += 1
+        except Exception as e:
+            print(f"  Error moving {f.name}: {e}", file=sys.stderr)
+
+    print(f"\n✓ Successfully moved {success_label} ({moved_count} files) to:\n  {dest_dir}")
+    return moved_count
+
+
+def report_remaining_files(target_dir: Path) -> None:
+    """Print remaining GoogleFlow* files in target_dir after cleanup moves."""
+    remaining_files = [
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.name.startswith("GoogleFlow")
+    ]
+    if remaining_files:
+        print(f"\nRemaining files in main directory ({len(remaining_files)} files):")
+        for p in sorted(remaining_files):
+            print(f"  • {p.name}")
+        print("👉 These are the invalid / incomplete files to investigate or retry.")
+    else:
+        print("\nAll valid pairs and source images moved; main directory is now clean!")
+
+
 def offer_and_move_proper_pairs(
     valid_ids: list[tuple[str, str]],
     items_by_id: dict[str, dict],
@@ -304,7 +382,7 @@ def offer_and_move_proper_pairs(
     valid_files_to_move = []
     eligible_ids = []
 
-    for mid, model in valid_ids:
+    for mid, _model in valid_ids:
         if mid in exclude_ids:
             continue
         d = items_by_id.get(mid, {})
@@ -323,61 +401,47 @@ def offer_and_move_proper_pairs(
     num_sets = len(eligible_ids)
     num_files = len(valid_files_to_move)
 
-    print("\n----------------------------------------------------------------------")
-    print(f" Proper Pairs & Sidecars ({num_sets} valid sets, {num_files} files)")
-    print("----------------------------------------------------------------------")
-    print(f"Moving these out isolates only the invalid, incomplete, or broken files in:")
-    print(f"  {target_dir}")
+    moved_count = _offer_and_move_files(
+        files_to_move=valid_files_to_move,
+        target_dir=target_dir,
+        subfolder_name=subfolder_name,
+        header_title=f"Proper Pairs & Sidecars ({num_sets} valid sets, {num_files} files)",
+        description_line="Moving these out isolates only the invalid, incomplete, or broken files in:",
+        prompt_text=f"Do you want to move all proper pairs and sidecars to '{subfolder_name}/'? [y/N]: ",
+        flag_hint="--move-proper",
+        skip_label="proper pairs",
+        success_label=f"{num_sets} proper sets",
+        auto_move=auto_move,
+    )
+    return (num_sets, moved_count) if moved_count > 0 else (0, 0)
 
-    do_move = False
-    if auto_move:
-        print(f"\n--move-proper flag provided. Moving valid sets to '{subfolder_name}/' automatically.")
-        do_move = True
-    elif sys.stdin.isatty():
-        try:
-            resp = input(
-                f"\nDo you want to move all proper pairs and sidecars to '{subfolder_name}/'? [y/N]: "
-            ).strip().lower()
-            do_move = (resp in ("y", "yes"))
-        except (KeyboardInterrupt, EOFError):
-            print("\nSkipped moving proper pairs.")
-            return 0, 0
-    else:
-        print(f"\nNon-interactive session. Use --move-proper to automatically move valid sets to '{subfolder_name}/'.")
-        return 0, 0
 
-    if not do_move:
-        print("Skipped. Proper pairs will remain in the current directory.")
-        return 0, 0
+def offer_and_move_source_images(
+    source_files: list[Path],
+    target_dir: Path,
+    subfolder_name: str = "sources",
+    auto_move: bool = False,
+) -> int:
+    """
+    Offers to move source/ingredient images starting with 'GoogleFlow_Source_' to a subfolder.
+    Returns the number of files moved.
+    """
+    files_to_move = [f for f in source_files if f.exists() and f.parent == target_dir]
+    if not files_to_move:
+        return 0
 
-    dest_dir = target_dir / subfolder_name
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    moved_count = 0
-    for f in valid_files_to_move:
-        try:
-            dest_file = dest_dir / f.name
-            shutil.move(str(f), str(dest_file))
-            moved_count += 1
-        except Exception as e:
-            print(f"  Error moving {f.name}: {e}", file=sys.stderr)
-
-    print(f"\n✓ Successfully moved {num_sets} proper sets ({moved_count} files) to:\n  {dest_dir}")
-
-    # Count remaining GoogleFlow files in target_dir
-    remaining_files = [
-        p for p in target_dir.iterdir()
-        if p.is_file() and p.name.startswith("GoogleFlow")
-    ]
-    if remaining_files:
-        print(f"\nRemaining files in main directory ({len(remaining_files)} files):")
-        for p in sorted(remaining_files):
-            print(f"  • {p.name}")
-        print("👉 These are the invalid / incomplete files to investigate or retry.")
-    else:
-        print("\nAll files were proper pairs; main directory is now clean!")
-
-    return num_sets, moved_count
+    return _offer_and_move_files(
+        files_to_move=files_to_move,
+        target_dir=target_dir,
+        subfolder_name=subfolder_name,
+        header_title=f"Source Images ({len(files_to_move)} GoogleFlow_Source_* file(s))",
+        description_line="Moving source/ingredient images out keeps them organized separately from:",
+        prompt_text=f"Do you want to move all source images to '{subfolder_name}/'? [y/N]: ",
+        flag_hint="--move-proper / --move-sources",
+        skip_label="source images",
+        success_label="source images",
+        auto_move=auto_move,
+    )
 
 
 def validate_directory(
@@ -386,6 +450,8 @@ def validate_directory(
     auto_fix_duplicates: bool = False,
     auto_move_proper: bool = False,
     proper_subfolder: str = "proper_pairs",
+    auto_move_sources: bool = False,
+    sources_subfolder: str = "sources",
 ) -> int:
     target_path = Path(target_dir).expanduser().resolve()
     if not target_path.exists() or not target_path.is_dir():
@@ -413,9 +479,10 @@ def validate_directory(
 
         total_flow_files += 1
 
-        # Match unique source images
-        m_src = SOURCE_PATTERN.match(name)
-        if m_src:
+        # Match unique source images (starting with 'GoogleFlow_Source_')
+        if SOURCE_PATTERN.match(name) or (
+            name.startswith("GoogleFlow_Source_") and entry.suffix.lower() in IMAGE_EXTENSIONS
+        ):
             source_files.append(entry)
             all_matched_files.add(entry)
             continue
@@ -630,21 +697,35 @@ def validate_directory(
             exclude_ids=unresolved_duplicate_ids,
         )
 
+    sources_moved_files = 0
+    if source_files:
+        sources_moved_files = offer_and_move_source_images(
+            source_files=source_files,
+            target_dir=target_path,
+            subfolder_name=sources_subfolder,
+            auto_move=auto_move_proper or auto_move_sources,
+        )
+
+    if proper_moved_files > 0 or sources_moved_files > 0:
+        report_remaining_files(target_path)
+
     print("\n" + "=" * 70)
     if proper_moved_files > 0:
         print(f" [INFO] Moved {proper_moved_sets} proper pairs ({proper_moved_files} files) to: {proper_subfolder}/")
+    if sources_moved_files > 0:
+        print(f" [INFO] Moved {sources_moved_files} source image(s) to: {sources_subfolder}/")
 
     if has_standard_errors:
         print(" RESULT: FAILED (Discrepancies found in file pairs or sidecars)")
-        if proper_moved_files > 0:
-            print(f" NOTE: Proper pairs were moved. Only invalid/incomplete files remain in:")
+        if proper_moved_files > 0 or sources_moved_files > 0:
+            print(f" NOTE: Valid/source files were moved. Only remaining/invalid files stay in:")
             print(f"       {target_path}")
         print("=" * 70)
         return 1
     elif duplicates_present and not duplicates_triaged_cleanly:
         print(" RESULT: FAILED (Duplicate image content detected under multiple IDs)")
-        if proper_moved_files > 0:
-            print(f" NOTE: Proper pairs were moved. Only invalid/duplicate files remain in:")
+        if proper_moved_files > 0 or sources_moved_files > 0:
+            print(f" NOTE: Valid/source files were moved. Only invalid/duplicate files remain in:")
             print(f"       {target_path}")
         print("=" * 70)
         return 1
@@ -687,12 +768,22 @@ def main():
         "--move-proper",
         "-m",
         action="store_true",
-        help="Automatically move proper pairs and sidecars to subfolder without prompting",
+        help="Automatically move proper pairs/sidecars and source images to subfolders without prompting",
     )
     parser.add_argument(
         "--proper-subfolder",
         default="proper_pairs",
         help="Subfolder name to move proper pairs into (default: 'proper_pairs')",
+    )
+    parser.add_argument(
+        "--move-sources",
+        action="store_true",
+        help="Automatically move GoogleFlow_Source_* images to sources subfolder without prompting",
+    )
+    parser.add_argument(
+        "--sources-subfolder",
+        default="sources",
+        help="Subfolder name to move source images into (default: 'sources')",
     )
     args = parser.parse_args()
 
@@ -703,6 +794,8 @@ def main():
         auto_fix_duplicates=args.fix_duplicates,
         auto_move_proper=args.move_proper,
         proper_subfolder=args.proper_subfolder,
+        auto_move_sources=args.move_sources,
+        sources_subfolder=args.sources_subfolder,
     )
     sys.exit(code)
 
