@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads Post Downloader
 // @namespace    https://github.com/neo-anderson/scripts
-// @version      2.0.0
+// @version      2.1.2
 // @description  Download full-quality images, videos, and a sidecar JSON metadata file from Threads posts, with a non-intrusive media-count overlay on each post.
 // @match        *://*.threads.net/*
 // @match        *://*.threads.com/*
@@ -272,8 +272,69 @@
     }
   }
 
-  // ── On-Demand Video URL Resolution (ONLY runs when Download is clicked) ────
+  // ── Media Quality Scoring & On-Demand API Resolution ────────────────────────
   const videoCache = new Map();
+  // One-time startup index of SSR <script type="application/json"> payloads
+  // Maps post_id -> { videos: [...], imagesByKey: Map<string, ImageCandidate> }
+  const ssrPostMediaCache = new Map();
+
+  function getImageQualityScore(url, declaredWidth = 0) {
+    let width = declaredWidth || 0;
+    let isHdr = false;
+    let isDownscaled = false;
+    let formatRank = 2; // default jpeg
+
+    try {
+      const parsed = new URL(url);
+      const stp = parsed.searchParams.get('stp') || '';
+      if (stp.includes('dst-jpegr')) {
+        isHdr = true;
+        formatRank = 3;
+      } else if (stp.includes('dst-jpg')) {
+        formatRank = 2;
+      } else if (stp.includes('dst-webp')) {
+        formatRank = 1;
+      }
+      if (/(?:^|_)[sp]\d+x\d+(?:_|$)/.test(stp)) {
+        isDownscaled = true;
+      }
+      if (!width) {
+        const efgDecoded = decodeEfgParam(url);
+        const m = efgDecoded.match(/xpids\.(\d+)/);
+        if (m) width = parseInt(m[1], 10);
+        if (/\.hdr\./i.test(efgDecoded)) isHdr = true;
+      }
+    } catch {
+      // ignore
+    }
+
+    return { width, isHdr, isDownscaled, formatRank };
+  }
+
+  function compareImageCandidates(a, b) {
+    // 1. Prefer unscaled originals over sNxN / pNxN resized variants when widths are equal or unknown
+    if (a.width !== b.width) return b.width - a.width;
+    if (a.isDownscaled !== b.isDownscaled) return a.isDownscaled ? 1 : -1;
+    // 2. Prefer HDR (dst-jpegr with gain map) over SDR on equal width
+    if (a.isHdr !== b.isHdr) return b.isHdr ? 1 : -1;
+    // 3. Prefer JPEG over WebP on equal width
+    return b.formatRank - a.formatRank;
+  }
+
+  function getImageMatchKey(url) {
+    try {
+      const parsed = new URL(url);
+      const ck = parsed.searchParams.get('ig_cache_key');
+      if (ck) return `ck:${ck.split('.')[0]}`;
+      // Fallback: Instagram asset filename stem (e.g. "572723572_17899246860299640_..._n.jpg")
+      const file = parsed.pathname.split('/').pop() || '';
+      const stem = file.replace(/\.[^.]+$/, '');
+      if (stem) return `stem:${stem}`;
+      return `path:${parsed.pathname}`;
+    } catch {
+      return `url:${url}`;
+    }
+  }
 
   function pickBestVideoVersion(videoVersions) {
     if (!Array.isArray(videoVersions) || videoVersions.length === 0) return null;
@@ -291,53 +352,103 @@
     return valid[0];
   }
 
-  function pickBestCandidateImage(imageVersions2) {
+  function pickBestCandidateImageObj(imageVersions2) {
     const candidates = imageVersions2?.candidates;
     if (!Array.isArray(candidates) || candidates.length === 0) return null;
-    const valid = candidates.filter((c) => c && typeof c.url === 'string');
-    if (valid.length === 0) return null;
-    valid.sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
-    return valid[0].url;
+    const scored = [];
+    for (const c of candidates) {
+      if (!c || typeof c.url !== 'string' || !c.url.startsWith('http')) continue;
+      const q = getImageQualityScore(c.url, c.width || 0);
+      scored.push({
+        url: c.url,
+        width: q.width || c.width || 0,
+        height: c.height || 0,
+        isHdr: q.isHdr,
+        isDownscaled: q.isDownscaled,
+        formatRank: q.formatRank,
+      });
+    }
+    if (scored.length === 0) return null;
+    scored.sort(compareImageCandidates);
+    return scored[0];
   }
 
-  function extractVideosFromPostObject(obj) {
+  function pickBestCandidateImage(imageVersions2) {
+    return pickBestCandidateImageObj(imageVersions2)?.url || null;
+  }
+
+  function extractMediaFromPostObject(obj) {
     const videos = [];
+    const images = [];
+
     if (Array.isArray(obj.carousel_media) && obj.carousel_media.length > 0) {
       for (const item of obj.carousel_media) {
         if (!item || typeof item !== 'object') continue;
-        const best = pickBestVideoVersion(item.video_versions);
-        if (best) {
+        const bestImg = pickBestCandidateImageObj(item.image_versions2);
+        if (bestImg) images.push(bestImg);
+        const bestVid = pickBestVideoVersion(item.video_versions);
+        if (bestVid) {
           videos.push({
-            url: best.url,
-            width: best.width || item.original_width || null,
-            height: best.height || item.original_height || null,
-            type: best.type ?? null,
+            url: bestVid.url,
+            width: bestVid.width || item.original_width || null,
+            height: bestVid.height || item.original_height || null,
+            type: bestVid.type ?? null,
             media_id: item.pk || item.id || null,
-            cover_url: pickBestCandidateImage(item.image_versions2),
+            cover_url: bestImg?.url || null,
           });
         }
       }
     }
-    const directBest = pickBestVideoVersion(obj.video_versions);
-    if (directBest) {
+
+    const directImg = pickBestCandidateImageObj(obj.image_versions2);
+    if (directImg) images.push(directImg);
+
+    const directVid = pickBestVideoVersion(obj.video_versions);
+    if (directVid) {
       videos.push({
-        url: directBest.url,
-        width: directBest.width || obj.original_width || null,
-        height: directBest.height || obj.original_height || null,
-        type: directBest.type ?? null,
+        url: directVid.url,
+        width: directVid.width || obj.original_width || null,
+        height: directVid.height || obj.original_height || null,
+        type: directVid.type ?? null,
         media_id: obj.pk || obj.id || null,
-        cover_url: pickBestCandidateImage(obj.image_versions2),
+        cover_url: directImg?.url || null,
       });
     }
-    return videos;
+
+    return { videos, images };
   }
 
-  function findVideosInJsonForCode(root, targetCode) {
-    if (!root || typeof root !== 'object') return [];
+  function extractVideosFromPostObject(obj) {
+    return extractMediaFromPostObject(obj).videos;
+  }
+
+  function recordSsrPostMedia(code, { videos, images }) {
+    if (!code) return;
+    const entry = ssrPostMediaCache.get(code) || { videos: [], imagesByKey: new Map() };
+    const seenVids = new Set(entry.videos.map((v) => getUrlPathKey(v.url)));
+    for (const v of videos) {
+      const k = getUrlPathKey(v.url);
+      if (!seenVids.has(k)) {
+        seenVids.add(k);
+        entry.videos.push(v);
+      }
+    }
+    for (const im of images) {
+      const k = getImageMatchKey(im.url);
+      const prev = entry.imagesByKey.get(k);
+      if (!prev || compareImageCandidates(im, prev) < 0) {
+        entry.imagesByKey.set(k, im);
+      }
+    }
+    if (entry.videos.length > 0 || entry.imagesByKey.size > 0) {
+      ssrPostMediaCache.set(code, entry);
+    }
+  }
+
+  function indexJsonForPosts(root, targetCode = null) {
+    if (!root || typeof root !== 'object') return;
     const stack = [root];
     const visited = new Set();
-    const results = [];
-    const seen = new Set();
 
     while (stack.length > 0) {
       const node = stack.pop();
@@ -352,14 +463,14 @@
         continue;
       }
 
-      if (node.code === targetCode && (node.video_versions || node.carousel_media)) {
-        for (const v of extractVideosFromPostObject(node)) {
-          const key = getUrlPathKey(v.url);
-          if (!seen.has(key)) {
-            seen.add(key);
-            results.push(v);
-          }
-        }
+      if (
+        typeof node.code === 'string' &&
+        node.code.length >= 5 &&
+        node.code.length <= 32 &&
+        (!targetCode || node.code === targetCode) &&
+        (node.video_versions || node.carousel_media || node.image_versions2)
+      ) {
+        recordSsrPostMedia(node.code, extractMediaFromPostObject(node));
       }
 
       for (const key of Object.keys(node)) {
@@ -367,45 +478,43 @@
         if (val && typeof val === 'object') stack.push(val);
       }
     }
-    return results;
   }
 
-  function scanDocScriptsForPostVideos(doc, postId) {
+  function indexSsrScripts(doc = document, targetCode = null) {
     const scripts = doc.querySelectorAll('script[type="application/json"]');
-    const found = [];
-    const seen = new Set();
     for (const s of scripts) {
       const text = s.textContent;
-      if (!text || !text.includes(postId) || !text.includes('video_versions')) continue;
+      if (!text) continue;
+      if (targetCode && !text.includes(targetCode)) continue;
+      if (!text.includes('video_versions') && !text.includes('image_versions2')) continue;
       try {
-        for (const v of findVideosInJsonForCode(JSON.parse(text), postId)) {
-          const key = getUrlPathKey(v.url);
-          if (!seen.has(key)) {
-            seen.add(key);
-            found.push(v);
-          }
-        }
+        indexJsonForPosts(JSON.parse(text), targetCode);
       } catch {
         // ignore
       }
     }
-    return found;
   }
 
-  function extractVideosFromReactFiber(domEl, targetPostId) {
+  function scanDocScriptsForPostVideos(doc, postId) {
+    indexSsrScripts(doc, postId);
+    return ssrPostMediaCache.get(postId)?.videos || [];
+  }
+
+  function extractMediaFromReactFiber(domEl, targetPostId) {
     try {
       const rawEl = domEl.wrappedJSObject || domEl;
       const fiberKey = Object.keys(rawEl).find(
         (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
       );
-      if (!fiberKey) return [];
+      if (!fiberKey) return { videos: [], images: [] };
 
       let fiber = rawEl[fiberKey];
       let steps = 0;
-      const found = [];
-      const seen = new Set();
+      const foundVideos = [];
+      const foundImages = [];
+      const seenVid = new Set();
 
-      while (fiber && steps < 40) {
+      while (fiber && steps < 45) {
         const props = fiber.memoizedProps;
         if (props && typeof props === 'object') {
           const candidates = [props.post, props.media, props.item, props.videoData, props];
@@ -413,11 +522,13 @@
             if (!cand || typeof cand !== 'object') continue;
             if (targetPostId && cand.code && cand.code !== targetPostId) continue;
 
-            for (const v of extractVideosFromPostObject(cand)) {
+            const extracted = extractMediaFromPostObject(cand);
+            for (const im of extracted.images) foundImages.push(im);
+            for (const v of extracted.videos) {
               const key = getUrlPathKey(v.url);
-              if (!seen.has(key)) {
-                seen.add(key);
-                found.push(v);
+              if (!seenVid.has(key)) {
+                seenVid.add(key);
+                foundVideos.push(v);
               }
             }
 
@@ -433,9 +544,9 @@
               const u = cand[urlField];
               if (typeof u === 'string' && /^https?:\/\/.+\.(mp4|m4v|webm)/i.test(u)) {
                 const key = getUrlPathKey(u);
-                if (!seen.has(key)) {
-                  seen.add(key);
-                  found.push({
+                if (!seenVid.has(key)) {
+                  seenVid.add(key);
+                  foundVideos.push({
                     url: u,
                     width: null,
                     height: null,
@@ -448,44 +559,81 @@
             }
           }
         }
-        if (found.length > 0) break;
+        if (foundVideos.length > 0 && foundImages.length > 0) break;
         fiber = fiber.return;
         steps++;
       }
-      return found;
+      return { videos: foundVideos, images: foundImages };
     } catch {
+      return { videos: [], images: [] };
+    }
+  }
+
+  function parsePostHtmlForVideos(html, postId) {
+    if (!html) return [];
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      return scanDocScriptsForPostVideos(doc, postId);
+    } catch (err) {
+      dbg('parsePostHtmlForVideos error:', err);
       return [];
     }
   }
 
-  function fetchPostPageVideos(postUrl, postId) {
+  async function fetchPostPageVideos(postUrl, postId) {
     dbg(`fetchPostPageVideos: requesting ${postUrl} for ${postId}`);
+    const htmlHeaders = {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    };
+
+    // 1. Primary: same-origin native fetch with cookies + Accept: text/html so Meta returns full SSR JSON
+    try {
+      const resp = await fetch(postUrl, {
+        method: 'GET',
+        credentials: 'include',
+        headers: htmlHeaders,
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        dbg(
+          `fetchPostPageVideos (native): HTTP ${resp.status}, len=${html.length}, hasPostId=${html.includes(postId)}, hasVideoVersions=${html.includes('video_versions')}`
+        );
+        const vids = parsePostHtmlForVideos(html, postId);
+        if (vids.length > 0) {
+          dbg(`fetchPostPageVideos (native): found ${vids.length} video(s)`, vids);
+          return vids;
+        }
+      }
+    } catch (err) {
+      dbg('fetchPostPageVideos (native) failed, falling back to GM_xmlhttpRequest:', err);
+    }
+
+    // 2. Fallback: GM_xmlhttpRequest with Accept: text/html
     return new Promise((resolve) => {
       GM_xmlhttpRequest({
         method: 'GET',
         url: postUrl,
+        headers: htmlHeaders,
         timeout: 15000,
         onload(resp) {
-          dbg(`fetchPostPageVideos: HTTP ${resp.status}, length=${resp.responseText?.length || 0}`);
-          if (resp.status >= 200 && resp.status < 300 && resp.responseText) {
-            try {
-              const doc = new DOMParser().parseFromString(resp.responseText, 'text/html');
-              const vids = scanDocScriptsForPostVideos(doc, postId);
-              dbg(`fetchPostPageVideos: found ${vids.length} video(s)`, vids);
-              resolve(vids);
-              return;
-            } catch (err) {
-              dbg('fetchPostPageVideos parse error:', err);
-            }
+          const html = resp.responseText || '';
+          dbg(
+            `fetchPostPageVideos (GM): HTTP ${resp.status}, len=${html.length}, hasPostId=${html.includes(postId)}, hasVideoVersions=${html.includes('video_versions')}`
+          );
+          if (resp.status >= 200 && resp.status < 300 && html) {
+            const vids = parsePostHtmlForVideos(html, postId);
+            dbg(`fetchPostPageVideos (GM): found ${vids.length} video(s)`, vids);
+            resolve(vids);
+            return;
           }
           resolve([]);
         },
         onerror(err) {
-          dbg('fetchPostPageVideos onerror:', err);
+          dbg('fetchPostPageVideos (GM) onerror:', err);
           resolve([]);
         },
         ontimeout() {
-          dbg('fetchPostPageVideos ontimeout');
+          dbg('fetchPostPageVideos (GM) ontimeout');
           resolve([]);
         },
       });
@@ -495,7 +643,14 @@
   async function resolveVideosOnDemand(postEl, postUrl, postId) {
     if (videoCache.has(postId)) return videoCache.get(postId);
 
-    // 1. Direct non-blob <video src="https://...">
+    // 1. Check already-indexed SSR cache
+    const ssrVids = ssrPostMediaCache.get(postId)?.videos || [];
+    if (ssrVids.length > 0) {
+      videoCache.set(postId, ssrVids);
+      return ssrVids;
+    }
+
+    // 2. Direct non-blob <video src="https://...">
     const domVideoEls = Array.from(postEl.querySelectorAll('video'));
     const direct = [];
     const seen = new Set();
@@ -522,17 +677,22 @@
       return direct;
     }
 
-    // 2. Embedded SSR <script type="application/json"> in current document
+    // 3. Embedded SSR <script type="application/json"> in current document
     const fromScripts = scanDocScriptsForPostVideos(document, postId);
     if (fromScripts.length > 0) {
       videoCache.set(postId, fromScripts);
       return fromScripts;
     }
 
-    // 3. React Fiber on <video> elements
+    // 4. React Fiber on <video> elements, video cover <img>s, AND postEl itself
+    const fiberTargets = [...domVideoEls, postEl];
     const fromFiber = [];
-    for (const vidEl of domVideoEls) {
-      for (const v of extractVideosFromReactFiber(vidEl, postId)) {
+    for (const target of fiberTargets) {
+      const res = extractMediaFromReactFiber(target, postId);
+      if (res.images.length > 0 || res.videos.length > 0) {
+        recordSsrPostMedia(postId, res);
+      }
+      for (const v of res.videos) {
         const key = getUrlPathKey(v.url);
         if (!seen.has(key)) {
           seen.add(key);
@@ -545,7 +705,7 @@
       return fromFiber;
     }
 
-    // 4. Fetch the post permalink HTML and parse its embedded SSR JSON
+    // 5. Fetch the post permalink HTML and parse its embedded SSR JSON
     const fromPage = await fetchPostPageVideos(postUrl, postId);
     if (fromPage.length > 0) {
       videoCache.set(postId, fromPage);
@@ -618,38 +778,65 @@
   }
 
   function getBestImageInfo(img) {
-    const srcset = img.getAttribute('srcset') || '';
-    const srcAttr = img.getAttribute('src') || '';
-    const candidates = parseSrcset(srcset);
+    const rawCandidates = [];
 
-    let bestUrl = srcAttr;
-    let bestWidth = parseInt(img.getAttribute('width') || '0', 10) || img.naturalWidth || 0;
-    const height = parseInt(img.getAttribute('height') || '0', 10) || img.naturalHeight || 0;
-
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => {
-        if (a.unit === 'w' && b.unit !== 'w') return -1;
-        if (b.unit === 'w' && a.unit !== 'w') return 1;
-        return b.value - a.value;
-      });
-      bestUrl = candidates[0].url;
-      if (candidates[0].unit === 'w' && candidates[0].value > 0) {
-        bestWidth = Math.max(bestWidth, Math.round(candidates[0].value));
+    // 1. Collect <picture> > <source srcset> candidates (where HDR dst-jpegr often lives!)
+    const pictureEl = img.closest('picture');
+    if (pictureEl) {
+      for (const source of pictureEl.querySelectorAll('source[srcset]')) {
+        rawCandidates.push(...parseSrcset(source.getAttribute('srcset') || ''));
       }
     }
 
-    if (!bestUrl) bestUrl = img.currentSrc || '';
+    // 2. Collect img[srcset], img[src], and img.currentSrc
+    rawCandidates.push(...parseSrcset(img.getAttribute('srcset') || ''));
+    const srcAttr = img.getAttribute('src') || '';
+    if (srcAttr) rawCandidates.push({ url: srcAttr, value: 0, unit: '' });
+    if (img.currentSrc && img.currentSrc.startsWith('http')) {
+      rawCandidates.push({ url: img.currentSrc, value: 0, unit: '' });
+    }
+
+    const attrWidth = parseInt(img.getAttribute('width') || '0', 10) || img.naturalWidth || 0;
+    const height = parseInt(img.getAttribute('height') || '0', 10) || img.naturalHeight || 0;
+
+    // Score & deduplicate candidates, preferring highest width -> unscaled -> HDR (dst-jpegr) -> JPEG
+    const scoredByUrl = new Map();
+    for (const c of rawCandidates) {
+      if (!c.url || !c.url.startsWith('http')) continue;
+      const declaredW = c.unit === 'w' && c.value > 0 ? Math.round(c.value) : 0;
+      const q = getImageQualityScore(c.url, declaredW);
+      const existing = scoredByUrl.get(c.url);
+      const entry = {
+        url: c.url,
+        width: Math.max(q.width, declaredW, existing?.width || 0),
+        isHdr: q.isHdr,
+        isDownscaled: q.isDownscaled,
+        formatRank: q.formatRank,
+      };
+      scoredByUrl.set(c.url, entry);
+    }
+
+    const scoredList = Array.from(scoredByUrl.values());
+    scoredList.sort(compareImageCandidates);
+
+    const best = scoredList[0];
+    const bestUrl = best?.url || srcAttr || img.currentSrc || '';
+    const bestWidth = Math.max(best?.width || 0, attrWidth);
 
     let igCacheKey = null;
-    let isHdr = false;
+    let isHdr = Boolean(best?.isHdr);
     try {
       const parsed = new URL(bestUrl);
       igCacheKey = parsed.searchParams.get('ig_cache_key');
       const stp = parsed.searchParams.get('stp') || '';
-      isHdr = stp.includes('dst-jpegr');
+      if (stp.includes('dst-jpegr')) isHdr = true;
     } catch {
       // ignore
     }
+
+    const availableWidths = Array.from(
+      new Set(scoredList.map((s) => s.width).filter((w) => w > 0))
+    ).sort((a, b) => b - a);
 
     return {
       kind: 'image',
@@ -660,7 +847,7 @@
       is_hdr: isHdr,
       is_video_cover: isVideoCoverImage(img),
       ig_cache_key: igCacheKey,
-      available_widths: candidates.filter((c) => c.unit === 'w').map((c) => c.value),
+      available_widths: availableWidths,
     };
   }
 
@@ -697,10 +884,11 @@
     return null;
   }
 
-  // Fast media count for overlay badge (avoids innerText / URL parsing / atob)
-  function countPostMediaFast(postEl) {
+  // Fast media count for overlay badge (avoids innerText / heavy parsing)
+  function countPostMediaFast(postEl, postId) {
     const seenPaths = new Set();
     let imgCount = 0;
+    let coverVidCount = 0;
     const imgs = postEl.querySelectorAll('img');
     for (const img of imgs) {
       if (isProfilePicture(img)) continue;
@@ -711,8 +899,13 @@
       if (seenPaths.has(pathKey)) continue;
       seenPaths.add(pathKey);
       imgCount++;
+      if (isVideoCoverImage(img)) coverVidCount++;
     }
-    const vidCount = postEl.querySelectorAll('video').length;
+    const domVidCount = postEl.querySelectorAll('video').length;
+    // Note: [data-instancekey*="vpuid"] wraps [aria-label="Video player"], so only match one of them
+    const playerCount = postEl.querySelectorAll('[aria-label="Video player"]').length;
+    const ssrVidCount = ssrPostMediaCache.get(postId)?.videos?.length || 0;
+    const vidCount = Math.max(domVidCount, playerCount, coverVidCount, ssrVidCount);
     return { imgCount, vidCount };
   }
 
@@ -870,7 +1063,37 @@
     });
   }
 
+  function stripHdrDisableParam(url) {
+    // Threads appends &se=-1 to feed carousel dst-jpegr URLs (after &oe=), which tells
+    // the CDN to strip the Ultra HDR gain map. Removing se=-1 restores the full HDR file.
+    try {
+      const parsed = new URL(url);
+      if (parsed.searchParams.get('se') === '-1') {
+        parsed.searchParams.delete('se');
+        return parsed.toString();
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   async function fetchBlob(url, timeoutMs = 60000) {
+    const hdrUrl = stripHdrDisableParam(url);
+    if (hdrUrl) {
+      dbg(`Stripped &se=-1 for full HDR: ${hdrUrl.slice(0, 120)}...`);
+      try {
+        const res = await fetchBlobSingle(hdrUrl, timeoutMs);
+        return { ...res, finalUrl: hdrUrl };
+      } catch (hdrErr) {
+        dbg('Fetching without &se=-1 failed, falling back to original URL:', hdrErr);
+      }
+    }
+    const res = await fetchBlobSingle(url, timeoutMs);
+    return { ...res, finalUrl: url };
+  }
+
+  async function fetchBlobSingle(url, timeoutMs = 60000) {
     const t0 = performance.now();
     dbg(`fetchBlob: start -> ${url.slice(0, 120)}...`);
     try {
@@ -926,20 +1149,55 @@
       return;
     }
 
+    // Pull any higher-resolution or HDR image_versions2 candidates from SSR cache or React Fiber
+    if (!ssrPostMediaCache.has(data.post_id)) {
+      indexSsrScripts(document, data.post_id);
+      const fiberMedia = extractMediaFromReactFiber(postEl, data.post_id);
+      if (fiberMedia.images.length > 0 || fiberMedia.videos.length > 0) {
+        recordSsrPostMedia(data.post_id, fiberMedia);
+      }
+    }
+
+    const cachedMedia = ssrPostMediaCache.get(data.post_id);
+    if (cachedMedia && cachedMedia.imagesByKey.size > 0) {
+      for (const imgInfo of data.images) {
+        const key = getImageMatchKey(imgInfo.url);
+        const apiCand = cachedMedia.imagesByKey.get(key);
+        if (!apiCand) continue;
+        const domScore = getImageQualityScore(imgInfo.url, imgInfo.width || 0);
+        if (compareImageCandidates(apiCand, domScore) < 0) {
+          dbg(`Upgrading image ${key} from DOM (${domScore.width}w, hdr=${domScore.isHdr}) -> API (${apiCand.width}w, hdr=${apiCand.isHdr})`);
+          imgInfo.url = apiCand.url;
+          if (apiCand.width) imgInfo.width = apiCand.width;
+          if (apiCand.height) imgInfo.height = apiCand.height;
+          imgInfo.is_hdr = apiCand.isHdr;
+        }
+      }
+    }
+
+    const videoCoverCount = data.images.filter((im) => im.is_video_cover).length;
+    const expectedVideoCount = Math.max(
+      data.domVideoCount,
+      videoCoverCount,
+      cachedMedia?.videos?.length || 0
+    );
+
     dbg('Extracted post data:', {
       username: data.username,
       post_id: data.post_id,
       images: data.images.length,
       domVideoCount: data.domVideoCount,
+      videoCoverCount,
+      expectedVideoCount,
     });
 
     let videos = [];
-    if (data.domVideoCount > 0) {
+    if (expectedVideoCount > 0) {
       setState('downloading', ICON_DOWNLOAD, 'Resolving…', 'Resolving full-quality video URL…');
       videos = await resolveVideosOnDemand(postEl, data.post_url, data.post_id);
       if (videos.length === 0) {
         // Keep placeholders so failures are reported in badge & JSON
-        for (let i = 0; i < data.domVideoCount; i++) {
+        for (let i = 0; i < expectedVideoCount; i++) {
           videos.push({ url: null, width: null, height: null, cover_url: null });
         }
       }
@@ -965,8 +1223,8 @@
         setState('downloading', ICON_DOWNLOAD, `${mediaIndex}/${totalMedia}`, `Downloading ${mediaIndex}/${totalMedia}…`);
 
         try {
-          const { blob, contentType } = await fetchBlob(imgInfo.url);
-          const ext = getExtensionFromUrlOrMime(imgInfo.url, contentType, 'jpg');
+          const { blob, contentType, finalUrl } = await fetchBlob(imgInfo.url);
+          const ext = getExtensionFromUrlOrMime(finalUrl, contentType, 'jpg');
           const baseName = renderTemplate(settings.filenameTemplate, {
             username: data.username,
             date: data.date_local,
@@ -982,7 +1240,7 @@
           downloadedImagesMeta.push({
             index: mediaIndex,
             filename,
-            url: imgInfo.url,
+            url: finalUrl,
             width: imgInfo.width,
             height: imgInfo.height,
             file_size_bytes: blob.size,
@@ -1208,7 +1466,7 @@
       seenPosts.add(postEl);
 
       const { username, postId } = parsePermalinkInfo(anchor);
-      const { imgCount, vidCount } = countPostMediaFast(postEl);
+      const { imgCount, vidCount } = countPostMediaFast(postEl, postId);
       const totalCount = imgCount + vidCount;
 
       if (totalCount === 0 && !settings.showOnTextOnlyPosts) {
@@ -1306,6 +1564,7 @@
   });
 
   if (document.body) {
+    indexSsrScripts(document);
     observer.observe(document.body, { childList: true, subtree: true });
     scanPosts();
   }
